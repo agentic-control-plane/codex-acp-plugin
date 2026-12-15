@@ -1,0 +1,128 @@
+// Local stand-ins for the tunnel tests: a TLS "gateway" and a CONNECT proxy.
+// The certificate is a throwaway for localhost, made fresh on each run in a temp dir and removed on exit; it protects nothing.
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export const NO_CERT_REASON = "the openssl command is not installed, so the throwaway localhost certificate could not be made; tests that need the TLS stub are skipped";
+
+function makeLocalhostCert() {
+  const dir = mkdtempSync(join(tmpdir(), "acp-net-test-"));
+  const cert = join(dir, "cert.pem");
+  const key = join(dir, "key.pem");
+  const base = ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-days", "1", "-keyout", key, "-out", cert];
+  const san = ["-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"];
+  const cleanup = () => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* temp dir */ } };
+  let failure = "openssl ran but wrote no certificate";
+  // Older openssl builds have no -addext; Node then checks the name against the CN.
+  for (const args of [[...base, ...san], base]) {
+    try {
+      execFileSync("openssl", args, { stdio: "ignore", timeout: 20000 });
+      if (existsSync(cert) && existsSync(key)) {
+        // Explicit modes: a group-writable caFile is not trusted, and the
+        // umask (002 on many Linux desktops) must not decide the result.
+        chmodSync(cert, 0o644);
+        chmodSync(key, 0o600);
+        process.on("exit", cleanup);
+        return { cert, key };
+      }
+    } catch (err) {
+      if (err?.code === "ENOENT") { cleanup(); return { missing: true }; }
+      failure = err?.message || String(err);
+    }
+  }
+  cleanup();
+  return { error: `openssl is installed but could not make the localhost certificate: ${failure}` };
+}
+
+const made = makeLocalhostCert();
+/** Absolute paths (strings), or null when the certificate could not be made. */
+export const CERT = made.cert ?? null;
+export const KEY = made.key ?? null;
+/**
+ * The `skip` option for tests that need the TLS stub: a reason only when
+ * openssl is not installed. Any other openssl failure is not skipped, so
+ * those tests fail and show why (see startTlsGateway).
+ */
+export const CERT_SKIP = made.missing ? NO_CERT_REASON : false;
+const CERT_ERROR = made.error ?? NO_CERT_REASON;
+
+const listen = (server) => new Promise((r) => server.listen(0, "127.0.0.1", () => r(server.address().port)));
+
+/** `handler(req, body)` returns { status, json } or null (never answer). Default: 200 { decision: "allow" }. */
+export async function startTlsGateway(handler = () => ({ status: 200, json: { decision: "allow" } })) {
+  if (!CERT) throw new Error(CERT_ERROR);
+  const seen = [];
+  const server = https.createServer({ cert: readFileSync(CERT), key: readFileSync(KEY) }, (req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      seen.push({ url: req.url, method: req.method, headers: req.headers, body });
+      const out = handler(req, body);
+      if (!out) return;
+      if (out.status === 204) { res.writeHead(204); res.end(); return; }
+      res.writeHead(out.status, { "content-type": "application/json", ...(out.headers ?? {}) });
+      res.end(JSON.stringify(out.json ?? {}));
+    });
+  });
+  const port = await listen(server);
+  // "localhost", not the IP: the certificate is checked against the name.
+  return { seen, port, base: `https://localhost:${port}`, close: () => { server.closeAllConnections?.(); server.close(); } };
+}
+
+/** A "proxy" that accepts TCP connections and never answers (packets dropped off the office network). */
+export async function startSilentProxy() {
+  const sockets = new Set();
+  const state = { connections: 0 };
+  const server = net.createServer((socket) => {
+    state.connections += 1;
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => sockets.delete(socket));
+  });
+  const port = await listen(server);
+  return {
+    port, url: `http://127.0.0.1:${port}`,
+    get connections() { return state.connections; },
+    close: () => { for (const s of sockets) s.destroy(); server.close(); },
+  };
+}
+
+/** A loopback port with nothing listening on it (connections are refused). */
+export async function refusedPort() {
+  const server = net.createServer();
+  const port = await listen(server);
+  await new Promise((r) => server.close(r));
+  return port;
+}
+
+/** A CONNECT proxy that only ever dials loopback. `proxy.status = 407` makes it refuse. */
+export async function startConnectProxy() {
+  const connects = [];
+  const state = { status: 200 };
+  const server = http.createServer((req, res) => { res.writeHead(400); res.end(); });
+  server.on("connect", (req, clientSocket, head) => {
+    connects.push({ target: req.url, auth: req.headers["proxy-authorization"] });
+    if (state.status !== 200) { clientSocket.end(`HTTP/1.1 ${state.status} Refused\r\n\r\n`); return; }
+    const [host, port] = req.url.split(":");
+    if (host !== "localhost" && host !== "127.0.0.1") { clientSocket.end("HTTP/1.1 403 Forbidden\r\n\r\n"); return; }
+    const upstream = net.connect(Number(port), "127.0.0.1", () => {
+      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on("error", () => clientSocket.destroy());
+    clientSocket.on("error", () => upstream.destroy());
+  });
+  const port = await listen(server);
+  return {
+    connects, port, url: `http://127.0.0.1:${port}`,
+    set status(v) { state.status = v; },
+    close: () => { server.closeAllConnections?.(); server.close(); },
+  };
+}
