@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { CERT, CERT_SKIP, startTlsGateway, startConnectProxy } from "./_net-stubs.mjs";
+import { CERT, CERT_SKIP, startTlsGateway, startConnectProxy, refusedPort } from "./_net-stubs.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const GOVERN = join(ROOT, "bin", "govern.mjs");
@@ -112,19 +112,45 @@ test("c. PostToolUse goes through the tunnel to /govern/tool-output", NEEDS_CERT
   assert.ok(proxy.connects.length >= 1);
 });
 
-test("d. a proxy refusal blocks an unattended tier and names the proxy, not the key", NEEDS_CERT, async (t) => {
-  const gw = await startTlsGateway();
-  const proxy = await startConnectProxy();
-  t.after(() => { gw.close(); proxy.close(); });
-  proxy.status = 407;
-  const home = homeWith({ proxy: proxy.url, caFile: CERT });
+test("d. a proxy refusal goes direct: an unattended tier is governed, not blocked", NEEDS_CERT, async (t) => {
+  for (const status of [407, 403]) {
+    const gw = await startTlsGateway();
+    const proxy = await startConnectProxy();
+    t.after(() => { gw.close(); proxy.close(); });
+    proxy.status = status;
+    const home = homeWith({ proxy: proxy.url, caFile: CERT });
 
-  const res = await runHook(preEvent("bypassPermissions"), { home, base: gw.base });
-  assert.equal(res.hookSpecificOutput.permissionDecision, "deny");
-  assert.ok(res.systemMessage.includes("proxy 127.0.0.1:"), res.systemMessage);
-  assert.ok(res.systemMessage.includes("HTTP 407"), res.systemMessage);
-  assert.ok(!JSON.stringify(res).includes(TOKEN));
-  assert.equal(gw.seen.length, 0);
+    const res = await runHook(preEvent("bypassPermissions"), { home, base: gw.base });
+    assertAllowed(res);
+    assert.ok(proxy.connects.length >= 1, `HTTP ${status}: the proxy was asked first`);
+    assert.ok(gw.seen.some((s) => s.url === "/govern/tool-use"), `HTTP ${status}: the gateway was reached directly`);
+  }
+});
+
+test("d2. a proxy refusal with the gateway also unreachable direct: the outage posture applies per tier, never the key", NEEDS_CERT, async (t) => {
+  const port = await refusedPort();
+  const base = `https://localhost:${port}`;
+  for (const status of [407, 403]) {
+    const proxy = await startConnectProxy();
+    t.after(() => proxy.close());
+    proxy.status = status;
+    const home = homeWith({ proxy: proxy.url, caFile: CERT });
+
+    const unattended = await runHook(preEvent("bypassPermissions"), { home, base });
+    assert.equal(unattended.hookSpecificOutput.permissionDecision, "deny");
+    assert.match(unattended.systemMessage, /Gateway unreachable/);
+    assert.match(unattended.systemMessage, /fail-closed/i);
+    assert.ok(unattended.systemMessage.includes(`refused the connection (HTTP ${status})`), unattended.systemMessage);
+    assert.match(unattended.systemMessage, /direct connection also failed/);
+    assert.doesNotMatch(unattended.systemMessage, /key rejected/i);
+    assert.ok(!JSON.stringify(unattended).includes(TOKEN));
+
+    const interactive = await runHook(preEvent("default"), { home, base });
+    assert.notEqual(interactive.hookSpecificOutput?.permissionDecision, "deny", JSON.stringify(interactive));
+    assert.match(interactive.systemMessage, /UNGOVERNED: gateway unreachable/);
+    assert.doesNotMatch(interactive.systemMessage, /key rejected/i);
+    assert.ok(proxy.connects.length >= 2);
+  }
 });
 
 test("e. caFile only: direct TLS, allowed, the proxy sees nothing", NEEDS_CERT, async (t) => {

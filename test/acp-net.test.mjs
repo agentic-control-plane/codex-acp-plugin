@@ -4,7 +4,7 @@
 // Run with: node --test test/
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, symlinkSync, chmodSync, copyFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, symlinkSync, chmodSync, copyFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -94,21 +94,44 @@ test("3. NO_PROXY match goes direct, still trusting caFile", NEEDS_CERT, async (
   assert.equal(gw.seen.length, 1);
 });
 
-test("4. a proxy refusal (407) is reported, nothing else is tried", NEEDS_CERT, async (t) => {
-  const gw = await startTlsGateway();
-  const proxy = await startConnectProxy();
-  t.after(() => { gw.close(); proxy.close(); });
-  proxy.status = 407;
-  const dir = netDir({ proxy: proxy.url, caFile: CERT });
+test("4. a proxy refusal (407/403) goes direct once; if that fails too, the error names both", NEEDS_CERT, async (t) => {
+  for (const status of [407, 403]) {
+    const gw = await startTlsGateway();
+    const proxy = await startConnectProxy();
+    t.after(() => { gw.close(); proxy.close(); });
+    proxy.status = status;
+    const dir = netDir({ proxy: proxy.url, caFile: CERT });
 
-  await assert.rejects(
-    acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir }),
-    (err) => {
-      assert.match(err.message, /proxy 127\.0\.0\.1:\d+ refused the connection \(HTTP 407\)/);
-      return true;
-    },
-  );
-  assert.equal(gw.seen.length, 0);
+    const res = await acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir });
+    assert.equal(res.status, 200);
+    assert.equal(proxy.connects.length, 1);
+    assert.equal(gw.seen.length, 1);
+
+    const port = await refusedPort();
+    await assert.rejects(
+      acpFetch(`https://localhost:${port}/govern/tool-use`, makeInit(), { env: {}, dir }),
+      (err) => {
+        assert.match(err.message, new RegExp(`proxy 127\\.0\\.0\\.1:\\d+ refused the connection \\(HTTP ${status}\\); direct connection also failed`));
+        assert.equal(err.httpStatus, undefined);
+        return true;
+      },
+    );
+    assert.equal(proxy.connects.length, 2);
+  }
+});
+
+test("4b. a proxy refusal without caFile goes direct through the bare fetch", async (t) => {
+  const proxy = await startConnectProxy();
+  t.after(() => proxy.close());
+  proxy.status = 407;
+  const realFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => { calls.push(String(url)); return new Response("{}", { status: 200 }); };
+  t.after(() => { globalThis.fetch = realFetch; });
+  const res = await acpFetch("https://acp.example.test/govern/tool-use", makeInit(), { env: { HTTPS_PROXY: proxy.url }, dir: netDir(null) });
+  assert.equal(res.status, 200);
+  assert.deepEqual(calls, ["https://acp.example.test/govern/tool-use"]);
+  assert.equal(proxy.connects.length, 1);
 });
 
 test("5. an unreachable proxy falls back to a direct connection", NEEDS_CERT, async (t) => {
@@ -335,4 +358,56 @@ test("14. a network.json that others can write reads as not configured, and says
   assert.deepEqual(readNetworkFile(dir), { proxy: null, caFile: null });
   chmodSync(p, 0o600);
   assert.deepEqual(readNetworkFile(dir), { proxy: "http://proxy.corp:8080", caFile: "/etc/company-ca.crt" });
+});
+
+test("15. an abort that fires while the tunnel modules load is not lost", NEEDS_CERT, async (t) => {
+  const gw = await startTlsGateway(() => null); // never answers
+  const proxy = await startConnectProxy();
+  t.after(() => { gw.close(); proxy.close(); });
+  const dir = netDir({ proxy: proxy.url, caFile: CERT });
+  const controller = new AbortController();
+  const started = Date.now();
+  const p = acpFetch(`${gw.base}/govern/tool-use`, makeInit({ signal: controller.signal }), { env: {}, dir });
+  controller.abort();
+  await assert.rejects(p, (err) => err.name === "AbortError");
+  assert.ok(Date.now() - started < 1000, `${Date.now() - started} ms`);
+  assert.equal(proxy.connects.length, 0);
+});
+
+test("16. a caFile over the size cap is not read", NEEDS_CERT, async (t) => {
+  const gw = await startTlsGateway();
+  t.after(() => gw.close());
+  // The real certificate, padded past 4 MB: trusted only if the file were read.
+  const big = join(mkdtempSync(join(tmpdir(), "acp-net-ca-")), "big.pem");
+  writeFileSync(big, readFileSync(CERT, "utf8") + "\n".repeat(4 * 1024 * 1024 + 1));
+  chmodSync(big, 0o600);
+  await assert.rejects(
+    acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir: netDir({ proxy: null, caFile: big }) }),
+    /secure connection to localhost failed/,
+  );
+  // NODE_EXTRA_CA_CERTS gets the same cap.
+  await assert.rejects(
+    acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: { NODE_EXTRA_CA_CERTS: big }, dir: netDir({ proxy: null, caFile: "/nonexistent/ca.pem" }) }),
+    /secure connection to localhost failed/,
+  );
+  // The same certificate at normal size is trusted, so the cap is what refused it.
+  const res = await acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir: netDir({ proxy: null, caFile: CERT }) });
+  assert.equal(res.status, 200);
+});
+
+test("17. the ignored-file notice prints no control characters from the path", { skip: CERT_SKIP || NEEDS_POSIX.skip }, async (t) => {
+  const gw = await startTlsGateway();
+  t.after(() => gw.close());
+  const loose = join(mkdtempSync(join(tmpdir(), "acp-net-ca-")), "evil\n\u001b[2Jca.pem");
+  copyFileSync(CERT, loose);
+  chmodSync(loose, 0o666);
+  const realWrite = process.stderr.write;
+  const notes = [];
+  process.stderr.write = (chunk) => { notes.push(String(chunk)); return true; };
+  t.after(() => { process.stderr.write = realWrite; });
+  await assert.rejects(acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir: netDir({ proxy: null, caFile: loose }) }));
+  process.stderr.write = realWrite;
+  assert.equal(notes.length, 1, notes.join(""));
+  assert.match(notes[0], /evil\?\?\[2Jca\.pem/);
+  assert.doesNotMatch(notes[0].slice(0, -1), /[\u0000-\u001f]/);
 });
