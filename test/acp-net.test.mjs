@@ -107,9 +107,10 @@ test("4. a proxy refusal (407/403) goes direct once; if that fails too, the erro
     assert.equal(proxy.connects.length, 1);
     assert.equal(gw.seen.length, 1);
 
+    // A fresh ~/.acp: the direct 200 above started a proxy skip in `dir`.
     const port = await refusedPort();
     await assert.rejects(
-      acpFetch(`https://localhost:${port}/govern/tool-use`, makeInit(), { env: {}, dir }),
+      acpFetch(`https://localhost:${port}/govern/tool-use`, makeInit(), { env: {}, dir: netDir({ proxy: proxy.url, caFile: CERT }) }),
       (err) => {
         assert.match(err.message, new RegExp(`proxy 127\\.0\\.0\\.1:\\d+ refused the connection \\(HTTP ${status}\\); direct connection also failed`));
         assert.equal(err.httpStatus, undefined);
@@ -284,9 +285,10 @@ test("11. an unreachable proxy without caFile falls back to the bare fetch", asy
   assert.equal(calls[0][1], init);
 
   // Direct fails too: both hops are named, the proxy password never is.
+  // (A fresh ~/.acp: the direct 200 above started a proxy skip in `dir`.)
   fail = Object.assign(new TypeError("fetch failed"), { cause: { code: "ENOTFOUND" } });
   await assert.rejects(
-    acpFetch(url, makeInit(), { env, dir }),
+    acpFetch(url, makeInit(), { env, dir: netDir(null) }),
     (err) => {
       assert.match(err.message, new RegExp(`proxy 127\\.0\\.0\\.1:${port} unreachable \\(.+\\); direct connection also failed \\(ENOTFOUND\\)`));
       assert.ok(!err.message.includes("hunter2"), err.message);
