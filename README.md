@@ -49,6 +49,10 @@ Codex's `requirements.toml` can carry this hook to every seat as a managed `PreT
 
 The enrollment-blocking option and the full file are in the guide: https://agenticcontrolplane.com/docs/enterprise/codex
 
+## Proxies and company certificates
+
+If your network sends HTTPS through a proxy, ACP uses it. It reads `HTTPS_PROXY` (and `NO_PROXY`) first, then the proxy the installer saved in `~/.acp/network.json`. If your company inspects HTTPS with its own certificate, set `NODE_EXTRA_CA_CERTS` to that certificate file, or let the installer save it. With none of these set, nothing changes.
+
 ## License
 
 MIT
