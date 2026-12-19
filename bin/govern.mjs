@@ -38,6 +38,11 @@
 // fail-open while the code failed closed on every tier):
 //   interactive  → fail OPEN, loudly — "[ACP] ⚠ UNGOVERNED" + ~/.acp/lapse.log
 //   subagent/background/api → stay fail-CLOSED (nobody is watching)
+// A machine that has never had an answer from ACP (no ~/.acp/first-contact)
+// proceeds on every tier instead, with a "not protected yet" notice at most
+// every 10 minutes and a lapse.log line, unless the operator chose to fail
+// closed (ACP_FAIL_MODE=closed or ~/.acp/failmode). After the first answer the
+// posture above applies unchanged.
 // Policy denies are unaffected — this only governs what happens when the
 // policy cannot be ASKED at all.
 // Fails OPEN on /api/v1/scoped-tokens errors by default — server-side
@@ -45,7 +50,7 @@
 // always fails open on token-request errors and surfaces a stderr warning;
 // future versions will respect the server's `scopedTokensFailMode` policy.
 
-import { readFileSync, appendFileSync, mkdirSync, writeFileSync, lstatSync, statSync, openSync, fstatSync, closeSync, constants } from "fs";
+import { readFileSync, appendFileSync, accessSync, mkdirSync, writeFileSync, lstatSync, statSync, openSync, fstatSync, closeSync, constants } from "fs";
 import { homedir } from "os";
 import { join, isAbsolute } from "path";
 
@@ -66,7 +71,7 @@ const ACP_GOVERN =
   process.env.ACP_API_BASE ||
   "https://govern.agenticcontrolplane.com";
 
-const PLUGIN_VERSION = "0.7.0";
+const PLUGIN_VERSION = "0.8.0";
 
 // Identifies the calling client to the server (per-client policy routing).
 // Each client's hooks.json sets this env var at invocation time:
@@ -74,6 +79,80 @@ const PLUGIN_VERSION = "0.7.0";
 // codex-plugin: this is the Codex adapter, so a missing env must never
 // declare itself a different client.
 const ACP_CLIENT = process.env.ACP_CLIENT || "codex-plugin";
+
+// Never-connected rule. ~/.acp/first-contact is written once, the first time
+// the policy check returns a verdict, and never rewritten; every ACP hook on
+// the machine shares it. While it is absent, an outage lets every tier proceed
+// with a notice (a proxy or firewall that has always blocked ACP must not
+// block every unattended run from the first minute). An operator who chose to
+// fail closed keeps that choice.
+const ACP_DIR = join(homedir(), ".acp");
+const FIRST_CONTACT_FILE = "first-contact";
+const NOT_PROTECTED_NOTICE_MS = 10 * 60 * 1000;
+
+// True only when <dir>/first-contact is cleanly absent. Any other error reads as "connected".
+function neverConnected(dir) {
+  try { lstatSync(join(dir, FIRST_CONTACT_FILE)); return false; }
+  catch (e) { return e?.code === "ENOENT"; }
+}
+
+// Called when the policy check returns a verdict. Writes once; never throws; never rewrites.
+function markFirstContact(dir, client) {
+  try {
+    lstatSync(join(dir, FIRST_CONTACT_FILE));
+    return;
+  } catch (e) {
+    if (e?.code !== "ENOENT") return;
+  }
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, FIRST_CONTACT_FILE), JSON.stringify({ at: new Date().toISOString(), client }) + "\n", { flag: "wx" });
+  } catch { /* already there, or not writable: never touch the call path */ }
+}
+
+// True when the notice should be shown now: at most once per 10 minutes per machine.
+// Fails toward showing: an unwritable marker repeats the notice, it never hides it.
+function claimNotProtectedNotice(dir, now = Date.now()) {
+  const marker = join(dir, "notices", "not-protected");
+  try {
+    let last = 0;
+    try { last = Date.parse(readFileSync(marker, "utf8").trim()) || 0; } catch { /* absent */ }
+    if (last <= now && now - last < NOT_PROTECTED_NOTICE_MS) return false;
+    mkdirSync(join(dir, "notices"), { recursive: true });
+    writeFileSync(marker, new Date(now).toISOString());
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+// Operator's explicit choice. Same read order as the other ACP hooks: env first, then the file.
+// Here it only switches the never-connected rule off; the tier posture is unchanged.
+function operatorFailClosed(dir, env = process.env) {
+  const v = String(env.ACP_FAIL_MODE || "").trim().toLowerCase();
+  if (v === "open" || v === "closed") return v === "closed";
+  try { return readFileSync(join(dir, "failmode"), "utf8").trim().toLowerCase() === "closed"; }
+  catch { return false; }
+}
+
+function notProtectedMessage(detail) {
+  const cert = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|certificate/i.test(String(detail));
+  return `[ACP] This machine isn't protected yet: ACP has never been reached from here (${detail}). `
+    + "This call ran without a policy check and was not recorded. "
+    + "Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer. "
+    + (cert ? "The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate. " : "")
+    + "Unchecked calls are listed in ~/.acp/lapse.log.";
+}
+
+// Reason text for a failed policy check: the timeout or fallback text, plus the
+// system error code when there is one ("fetch failed" alone tells the user
+// nothing; "fetch failed: SELF_SIGNED_CERT_IN_CHAIN" does).
+function failureDetail(err, timeoutText, fallback = "network error") {
+  if (err?.name === "AbortError" || err?.name === "TimeoutError") return timeoutText;
+  const msg = err?.message || fallback;
+  const code = err?.cause?.code;
+  return typeof code === "string" && !msg.includes(code) ? `${msg}: ${code}` : msg;
+}
 
 // Harness quirk switch. Codex adopted Claude Code's hook wire format but
 // its parser only ACTS on permissionDecision "deny" — "ask" and
@@ -723,8 +802,33 @@ async function handlePreToolUse() {
   // have nobody watching, so for them the block IS the safety net: they
   // stay fail-closed. Policy denies are unaffected — this is only about
   // not being able to ASK the policy.
+  // True only when the never-connected lapse line was written and ~/.acp is writable.
+  function logNeverConnected(tier, detail) {
+    try {
+      mkdirSync(ACP_DIR, { recursive: true });
+      accessSync(ACP_DIR, constants.W_OK);
+      appendFileSync(join(ACP_DIR, "lapse.log"),
+        JSON.stringify({ at: new Date().toISOString(), tool: input.tool_name, tier, detail, posture: "never-connected" }) + "\n");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function failPostureOnOutage(detail) {
     const tier = resolveAgentTier();
+    // Never had an answer from ACP on this machine: proceed on every tier,
+    // loudly, unless the operator chose to fail closed. Once first-contact
+    // exists this branch is never taken.
+    // The call must be recorded, and ~/.acp must be writable so the first
+    // verdict can ever mark the machine: if either fails, the machine could
+    // stay "never connected" for good, so today's posture applies instead.
+    if (!operatorFailClosed(ACP_DIR) && neverConnected(ACP_DIR) && logNeverConnected(tier, detail)) {
+      const out = { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } };
+      if (claimNotProtectedNotice(ACP_DIR)) out.systemMessage = notProtectedMessage(detail);
+      process.stdout.write(JSON.stringify(out));
+      process.exit(0);
+    }
     if (tier === "interactive") {
       // Lapse, loudly, and leave an audit trail ACP never saw.
       try {
@@ -847,6 +951,9 @@ async function handlePreToolUse() {
       return;
     }
     const data = await res.json();
+    if (data?.decision === "allow" || data?.decision === "deny" || data?.decision === "ask") {
+      markFirstContact(ACP_DIR, `${ACP_CLIENT}/${PLUGIN_VERSION}`);
+    }
     if (data.decision === "deny") {
       denyByPolicy(data.reason || "policy did not return a reason");
       return;
@@ -858,10 +965,7 @@ async function handlePreToolUse() {
     // decision is allow (or unspecified) — continue to step 2.
     policyAllowed = true;
   } catch (err) {
-    const reason = err && err.name === "AbortError"
-      ? "request timed out twice"
-      : (err && err.message ? err.message : "network error");
-    denyUnreachable(reason);
+    denyUnreachable(failureDetail(err, "request timed out twice", "network error"));
     return;
   }
 

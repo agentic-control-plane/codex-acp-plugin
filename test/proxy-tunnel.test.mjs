@@ -20,6 +20,8 @@ const TOKEN = "gsk_hook_secret_token_123";
 function homeWith(network) {
   const home = mkdtempSync(join(tmpdir(), "acp-tunnel-home-"));
   mkdirSync(join(home, ".acp"), { recursive: true });
+  // A machine that has reached ACP before: an outage gets today's posture.
+  writeFileSync(join(home, ".acp", "first-contact"), JSON.stringify({ at: "2026-01-01T00:00:00.000Z", client: "test/0" }) + "\n");
   if (network) {
     const p = join(home, ".acp", "network.json");
     writeFileSync(p, JSON.stringify({ source: "test", writtenAt: new Date().toISOString(), ...network }));
