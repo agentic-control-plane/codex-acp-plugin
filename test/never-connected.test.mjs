@@ -20,10 +20,9 @@ const SEED = JSON.stringify({ at: "2026-01-01T00:00:00.000Z", client: "test/0" }
 function notProtectedMessage(detail) {
   const cert = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|certificate/i.test(String(detail));
   return `[ACP] This machine isn't protected yet: ACP has never been reached from here (${detail}). `
-    + "This call ran without a policy check and was not recorded. "
-    + "Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer. "
-    + (cert ? "The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate. " : "")
-    + "Unchecked calls are listed in ~/.acp/lapse.log.";
+    + "This call was not checked by ACP; it is listed in ~/.acp/lapse.log. "
+    + "Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer."
+    + (cert ? " The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate." : "");
 }
 
 const newHome = () => mkdtempSync(join(tmpdir(), "acp-never-"));
@@ -38,7 +37,7 @@ function lapseLines(home) {
 }
 
 // A stub gateway. `reply` null = accepts the connection and never answers
-// (a dead gateway); otherwise { status, json }.
+// (a dead gateway); otherwise { status, json } or { status, raw } for an HTML body.
 async function startGateway(reply) {
   const sockets = new Set();
   const server = createServer((req, res) => {
@@ -46,8 +45,8 @@ async function startGateway(reply) {
     if (reply === null) return;
     req.on("end", () => {
       res.statusCode = reply.status;
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify(reply.json));
+      res.setHeader("content-type", reply.raw === undefined ? "application/json" : "text/html");
+      res.end(reply.raw ?? JSON.stringify(reply.json));
     });
   });
   server.on("connection", (s) => { sockets.add(s); s.on("close", () => sockets.delete(s)); });
@@ -189,6 +188,26 @@ test("7. never connected, 503, unattended: proceeds with the notice", async () =
   const res = await withGateway({ status: 503, json: { error: "down" } }, (base) => runHook(home, base, "auto"));
   assert.equal(res.hookSpecificOutput.permissionDecision, "allow");
   assert.equal(res.systemMessage, notProtectedMessage("HTTP 503 Service Unavailable"));
+  assert.equal(existsSync(acp(home, "first-contact")), false);
+  assert.equal(lapseLines(home)[0].posture, "never-connected");
+});
+
+test("7b. never connected, 404 / 407 / 429, unattended: proceeds with the notice, first-contact not written", async () => {
+  for (const status of [404, 407, 429]) {
+    const home = newHome();
+    const res = await withGateway({ status, json: { error: "x" } }, (base) => runHook(home, base, "auto"));
+    assert.equal(res.hookSpecificOutput.permissionDecision, "allow", String(status));
+    assert.match(res.systemMessage, /^\[ACP\] This machine isn't protected yet/);
+    assert.equal(existsSync(acp(home, "first-contact")), false);
+    assert.equal(lapseLines(home)[0].posture, "never-connected");
+  }
+});
+
+test("7c. never connected, a 200 HTML page (captive portal), unattended: proceeds with the notice, first-contact not written", async () => {
+  const home = newHome();
+  const res = await withGateway({ status: 200, raw: "<html><body>Sign in to the network</body></html>" }, (base) => runHook(home, base, "auto"));
+  assert.equal(res.hookSpecificOutput.permissionDecision, "allow");
+  assert.match(res.systemMessage, /^\[ACP\] This machine isn't protected yet/);
   assert.equal(existsSync(acp(home, "first-contact")), false);
   assert.equal(lapseLines(home)[0].posture, "never-connected");
 });
