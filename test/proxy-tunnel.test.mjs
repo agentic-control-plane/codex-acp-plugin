@@ -155,6 +155,48 @@ test("d2. a proxy refusal with the gateway also unreachable direct: the outage p
   }
 });
 
+test("d3. proxy refused, and ACP rejects the key on the direct attempt: the key-rejected outcome", NEEDS_CERT, async (t) => {
+  const gw = await startTlsGateway(() => ({ status: 401, json: { ok: false, reason: "unauthenticated" } }));
+  const proxy = await startConnectProxy();
+  t.after(() => { gw.close(); proxy.close(); });
+  proxy.status = 407;
+  const home = homeWith({ proxy: proxy.url, caFile: CERT });
+
+  const res = await runHook(preEvent("bypassPermissions"), { home, base: gw.base });
+  assert.equal(res.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(res.systemMessage, /Key rejected \(HTTP 401\)/);
+  assert.equal(gw.seen.filter((s) => s.url === "/govern/tool-use").length, 1, "the check arrived directly, once");
+});
+
+for (const status of [401, 403]) {
+  test(`d4. proxy refused, and a ${status} block page on the direct attempt: the unreachable outcome, not a rejected key`, NEEDS_CERT, async (t) => {
+    const gw = await startTlsGateway(() => ({ status, raw: "<html>Blocked by your network administrator</html>", type: "text/html" }));
+    const proxy = await startConnectProxy();
+    t.after(() => { gw.close(); proxy.close(); });
+    proxy.status = 407;
+    const home = homeWith({ proxy: proxy.url, caFile: CERT });
+
+    const res = await runHook(preEvent("bypassPermissions"), { home, base: gw.base });
+    assert.equal(res.hookSpecificOutput.permissionDecision, "deny");
+    assert.match(res.systemMessage, /Gateway unreachable/);
+    assert.match(res.systemMessage, new RegExp(`direct connection got HTTP ${status} that is not from ACP`));
+    assert.doesNotMatch(res.systemMessage, /key rejected/i);
+    assert.ok(!JSON.stringify(res).includes(TOKEN), "the key is never in the hook's output");
+  });
+}
+
+test("d5. through a working proxy (the normal path), a 401 without ACP's body is still the key-rejected outcome, as before", NEEDS_CERT, async (t) => {
+  const gw = await startTlsGateway(() => ({ status: 401, raw: "", type: "text/plain" }));
+  const proxy = await startConnectProxy();
+  t.after(() => { gw.close(); proxy.close(); });
+  const home = homeWith({ proxy: proxy.url, caFile: CERT });
+
+  const res = await runHook(preEvent("bypassPermissions"), { home, base: gw.base });
+  assert.equal(res.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(res.systemMessage, /Key rejected \(HTTP 401\)/);
+  assert.ok(proxy.connects.length >= 1, "the check went through the proxy");
+});
+
 test("e. caFile only: direct TLS, allowed, the proxy sees nothing", NEEDS_CERT, async (t) => {
   const gw = await startTlsGateway();
   const proxy = await startConnectProxy();
