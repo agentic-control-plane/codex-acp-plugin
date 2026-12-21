@@ -9,7 +9,7 @@ import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
-import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const GOVERN = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "govern.mjs");
@@ -38,6 +38,13 @@ function runPre(base, home, event) {
 }
 
 const tmpHome = () => mkdtempSync(join(tmpdir(), "acp-keyrej-"));
+// A machine that has reached ACP before, so an outage gets today's posture.
+function connectedHome() {
+  const home = tmpHome();
+  mkdirSync(join(home, ".acp"), { recursive: true });
+  writeFileSync(join(home, ".acp", "first-contact"), JSON.stringify({ at: "2026-01-01T00:00:00.000Z", client: "test/0" }) + "\n");
+  return home;
+}
 const DELETED = { error: "workspace deleted", code: "workspace_deleted" };
 
 test("interactive 401 proceeds with KEY REJECTED naming the key and the fix, and logs the lapse", async () => {
@@ -77,10 +84,10 @@ test("403 is treated like 401", async () => {
 });
 
 test("5xx keeps the outage posture", async () => {
-  const i = await withGateway(503, { error: "down" }, (b) => runPre(b, tmpHome(), { permission_mode: "default" }));
+  const i = await withGateway(503, { error: "down" }, (b) => runPre(b, connectedHome(), { permission_mode: "default" }));
   assert.equal(i.hookSpecificOutput.permissionDecision, "allow");
   assert.match(i.systemMessage, /UNGOVERNED: gateway unreachable \(HTTP 503/);
-  const u = await withGateway(503, { error: "down" }, (b) => runPre(b, tmpHome(), { permission_mode: "auto" }));
+  const u = await withGateway(503, { error: "down" }, (b) => runPre(b, connectedHome(), { permission_mode: "auto" }));
   assert.equal(u.hookSpecificOutput.permissionDecision, "deny");
   assert.match(u.systemMessage, /Gateway unreachable/);
 });

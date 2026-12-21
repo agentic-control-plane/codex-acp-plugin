@@ -6,10 +6,19 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const GOVERN = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "govern.mjs");
+
+// A machine that has reached ACP before: the outage posture below applies.
+// (A never-connected machine is covered in never-connected.test.mjs.)
+function connectedHome() {
+  const home = mkdtempSync(join(tmpdir(), "acp-posture-"));
+  mkdirSync(join(home, ".acp"), { recursive: true });
+  writeFileSync(join(home, ".acp", "first-contact"), JSON.stringify({ at: "2026-01-01T00:00:00.000Z", client: "test/0" }) + "\n");
+  return home;
+}
 
 function runHook(event) {
   // Unreachable gateway (port 9, discard) + throwaway HOME so the lapse log
@@ -18,7 +27,7 @@ function runHook(event) {
     input: JSON.stringify(event),
     env: {
       ...process.env,
-      HOME: mkdtempSync(join(tmpdir(), "acp-posture-")),
+      HOME: connectedHome(),
       ACP_BEARER_TOKEN: "test-token",
       ACP_GOVERN_BASE: "http://127.0.0.1:9",
       ACP_API_BASE: "http://127.0.0.1:9",
