@@ -1,6 +1,32 @@
-# codex-acp-plugin
+# Agentic Control Plane for Codex CLI
 
-Checks every shell command [Codex CLI](https://developers.openai.com/codex) runs against your [Agentic Control Plane](https://agenticcontrolplane.com) rules before it executes, and logs it with who ran it and from which session.
+Check Codex shell commands against your rules before they run. [Agentic Control Plane](https://agenticcontrolplane.com) (ACP) can allow a call, hold it for approval, or deny it. Current Codex builds also expose edits and MCP calls to hooks. [Coverage depends on your version](#what-codex-limits).
+
+**Codex skips untrusted hooks.** After setup, run `/hooks` in Codex and review the ACP entries. [Verify a call](#verify-your-first-call) before relying on protection.
+
+## Install
+
+Choose one route. The [shared installer](https://github.com/agentic-control-plane/acp-install) sets up Codex directly on macOS or Linux with Node.js. To use this repository’s plugin instead, follow the [manual route](#manual-plugin-install).
+
+**Local, no account.** Decisions and the audit log stay on your machine. Codex can't ask you mid-run, so a call that needs approval is blocked. To allow one your own rule holds, change `~/.acp/policy.json` and run it again. A safety-floor hold can't be allowed this way; run that command yourself. If `~/.acp/credentials` already exists, this machine stays connected and calls still go to that workspace, even with `--local`. If you connect a workspace later, the buffered local history uploads to it, including up to 500 characters of each call's arguments.
+
+```bash
+curl -sf https://agenticcontrolplane.com/install.sh | bash -s -- --only=codex --local
+```
+
+**Connected, with shared policy and activity.** Approve the device in your browser. This route also installs the MCP entry and the `codex-acp` launcher for model costs.
+
+```bash
+curl -sf https://agenticcontrolplane.com/install.sh | bash -s -- --only=codex
+```
+
+## Verify your first call
+
+1. Restart Codex. Run `/hooks`, review the ACP entries and trust them if they match what you installed. Repeat this check after rerunning the installer.
+2. Ask Codex to **run `pwd` with its shell tool**. Running it yourself bypasses the agent hook.
+3. Look for the decision in `tail ~/.acp/audit.jsonl` (local) or [Activity → Calls](https://cloud.agenticcontrolplane.com/activity) (connected). If you see `UNGOVERNED` or “not protected yet”, the command running is not proof that ACP checked it.
+
+## What the connected plugin adds
 
 - **Log.** Each command is recorded with identity and session.
 - **Control.** Server-side policy can deny a command or hold it for your approval. A hardline floor refuses catastrophic commands (`rm -rf /`, `mkfs`, fork bombs) and no configuration can allow them.
@@ -8,9 +34,9 @@ Checks every shell command [Codex CLI](https://developers.openai.com/codex) runs
 
 Companion to the [Claude Code plugin](https://github.com/agentic-control-plane/claude-code-acp-plugin) and the [Hermes plugin](https://github.com/agentic-control-plane/hermes-acp-plugin). Same backend, dashboard and rule keys, across every harness ACP supports ([coverage matrix](https://agenticcontrolplane.com/coverage)).
 
-If you just want Codex set up, `curl -sf https://agenticcontrolplane.com/install.sh | bash` does the hook, the MCP entry and the cost wrapper in one go. The steps below are the manual plugin route.
+## Manual plugin install
 
-## Install
+Use these commands inside Codex instead of the shared installer:
 
 ```
 /plugins marketplace add agentic-control-plane/codex-acp-plugin
@@ -25,7 +51,7 @@ $acp-connect
 
 Or by hand: get a token at [cloud.agenticcontrolplane.com/plugin/authorize](https://cloud.agenticcontrolplane.com/plugin/authorize) and write it to `~/.acp/credentials` (`chmod 600`).
 
-**Trust the hooks.** Codex skips plugin-bundled hooks until you review them. When prompted, review and trust the two `govern.mjs` entries. Until you do, nothing is checked.
+Review the two `govern.mjs` entries in `/hooks`, then [verify your first call](#verify-your-first-call).
 
 ## How it works
 
