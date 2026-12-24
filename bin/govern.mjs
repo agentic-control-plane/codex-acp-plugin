@@ -71,7 +71,7 @@ const ACP_GOVERN =
   process.env.ACP_API_BASE ||
   "https://govern.agenticcontrolplane.com";
 
-const PLUGIN_VERSION = "0.8.0";
+const PLUGIN_VERSION = "0.8.1";
 
 // Identifies the calling client to the server (per-client policy routing).
 // Each client's hooks.json sets this env var at invocation time:
@@ -435,9 +435,9 @@ function netSkipEnd(dir) {
 }
 
 // True when a direct answer came from ACP: a 2xx, or a body that is a JSON
-// object with `ok` false or a string `reason`, `error` or `code`. Reads at
-// most NET_SHAPE_MAX_BYTES of a clone (more = not ACP's), so the caller
-// still gets the whole body. Never throws.
+// object with `ok` false, a `decision` of deny or ask, or a string `reason`,
+// `error` or `code`. Reads at most NET_SHAPE_MAX_BYTES of a clone (more = not
+// ACP's), so the caller still gets the whole body. Never throws.
 async function netFromAcp(res) {
   if (res.ok) return true;
   let reader = null;
@@ -458,7 +458,8 @@ async function netFromAcp(res) {
     reader = null;
     const j = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     return !!j && typeof j === "object" && !Array.isArray(j) &&
-      (j.ok === false || ["reason", "error", "code"].some((k) => typeof j[k] === "string"));
+      (j.ok === false || j.decision === "deny" || j.decision === "ask" ||
+        ["reason", "error", "code"].some((k) => typeof j[k] === "string"));
   } catch {
     return false;
   } finally {
@@ -1091,10 +1092,25 @@ async function handlePreToolUse() {
       res = await askPolicy(RETRY_ATTEMPT_MS);
     }
     if (!res.ok) {
+      // A 4xx carrying a deny or ask IS the verdict (a rate-limit deny is a
+      // 429 with {decision, reason}), not an outage or a rejected key. A 4xx
+      // without one goes to denyGatewayError. An "allow" on a 4xx is not a
+      // verdict: an error status never lets a call through as checked.
       let code;
       if (res.status >= 400 && res.status < 500) {
         const errBody = await res.json().catch(() => null);
         code = typeof errBody?.code === "string" ? errBody.code : undefined;
+        if (errBody?.decision === "deny" || errBody?.decision === "ask") {
+          markFirstContact(ACP_DIR, `${ACP_CLIENT}/${PLUGIN_VERSION}`);
+        }
+        if (errBody?.decision === "deny") {
+          denyByPolicy(errBody.reason || `denied (HTTP ${res.status})`);
+          return;
+        }
+        if (errBody?.decision === "ask") {
+          ask(errBody.reason || "approval required");
+          return;
+        }
       }
       denyGatewayError(res.status, res.statusText, code);
       return;
